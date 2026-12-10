@@ -57,7 +57,7 @@ jobs:
           published_assets = {a["name"] for a in prev_release.get("assets", [])}
           prev_tag = prev_release.get("tag_name", "")
           prev_published_at = prev_release.get("published_at", "")
-          prev_build_match = re.search(r'\+(\d+)$', prev_tag)
+          prev_build_match = re.search(r'\+(\d+)', prev_tag)
           prev_build = int(prev_build_match.group(1)) if prev_build_match else 0
 
           drive_filenames = {os.path.basename(i.path) for i in target_items}
@@ -86,12 +86,23 @@ jobs:
                       core_version = m.group(1)
                       break
 
-          build_codes = [
+          core_builds = [
               int(m.group(1)) for item in target_items
-              if (m := re.search(r'_B(\d+)', os.path.basename(item.path)))
+              if os.path.basename(item.path).startswith("MiXplorer_")
+              and (m := re.search(r'_B(\d+)', os.path.basename(item.path)))
           ]
-          max_build = max(build_codes) if build_codes else 0
-          release_tag = f"v{core_version}+{max_build}"
+          addon_builds = [
+              int(m.group(1)) for item in target_items
+              if not os.path.basename(item.path).startswith("MiXplorer_")
+              and (m := re.search(r'_B(\d+)', os.path.basename(item.path)))
+          ]
+          max_build = max(core_builds) if core_builds else 0
+          max_addon_build = max(addon_builds) if addon_builds else 0
+          release_tag = (
+              f"v{core_version}+{max_build}.{max_addon_build}"
+              if max_addon_build
+              else f"v{core_version}+{max_build}"
+          )
 
           # 5. Parallel download
           os.makedirs("release_assets", exist_ok=True)
