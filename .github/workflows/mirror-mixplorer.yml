@@ -28,10 +28,11 @@ jobs:
           EXPECTED_CERT: "724eebd26a756e0762c255052e49709391baa21d17d98c34071e091f18b90063"
         run: |
           python3 - << 'EOF'
-          import os, sys, re, glob, hashlib, subprocess, requests, gdown
+          import os, sys, re, glob, json, time, socket, hashlib, subprocess, requests, gdown
           from concurrent.futures import ThreadPoolExecutor
 
           FOLDER_URL = "https://drive.google.com/drive/folders/1BfeK39boriHy-9q76eXLLqbCwfV17-Gv"
+          LATEST_JSON_URL = "https://mixplorer.com/latest/"
           HEADERS = {"Authorization": f"token {os.environ['GITHUB_TOKEN']}"}
           REPO = os.environ['REPO']
           EXPECTED_CERT = os.environ.get('EXPECTED_CERT', '').strip()
@@ -52,9 +53,15 @@ jobs:
 
           # 3. Diff against latest release on GitHub
           res = requests.get(f"https://api.github.com/repos/{REPO}/releases/latest", headers=HEADERS)
-          published_assets = {a["name"] for a in res.json().get("assets", [])} if res.status_code == 200 else set()
+          prev_release = res.json() if res.status_code == 200 else {}
+          published_assets = {a["name"] for a in prev_release.get("assets", [])}
+          prev_tag = prev_release.get("tag_name", "")
+          prev_published_at = prev_release.get("published_at", "")
+          prev_build_match = re.search(r'\+(\d+)$', prev_tag)
+          prev_build = int(prev_build_match.group(1)) if prev_build_match else 0
+
           drive_filenames = {os.path.basename(i.path) for i in target_items}
-          new_or_updated = [fn for fn in drive_filenames if fn not in published_assets]
+          new_or_updated = sorted(fn for fn in drive_filenames if fn not in published_assets)
 
           if not new_or_updated and published_assets:
               print("No new updates found. Exiting early.")
@@ -72,6 +79,12 @@ jobs:
               if m:
                   core_version = m.group(1)
                   break
+          if core_version == "unknown":
+              for item in target_items:
+                  m = re.search(r'MiXplorer_v?([0-9.]+)', os.path.basename(item.path))
+                  if m:
+                      core_version = m.group(1)
+                      break
 
           build_codes = [
               int(m.group(1)) for item in target_items
@@ -136,9 +149,127 @@ jobs:
               else:
                   addon_rows.append(row)
 
-          # 8. Render Markdown release notes
+          # 8. Fetch changelog from mixplorer.com/latest/ (IPv4 + JSON repair + beta fallback)
+          def fetch_latest_json():
+              orig_getaddrinfo = socket.getaddrinfo
+              def getaddrinfo_ipv4(host, port, family=0, *args, **kwargs):
+                  return orig_getaddrinfo(host, port, socket.AF_INET, *args, **kwargs)
+
+              socket.getaddrinfo = getaddrinfo_ipv4
+              try:
+                  for attempt in range(1, 4):
+                      try:
+                          r = requests.get(LATEST_JSON_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+                          r.raise_for_status()
+                          raw = r.text
+                          # Repair hand-edited JSON typos (e.g. missing closing quote before comma, trailing commas)
+                          repaired = re.sub(r'(:\s*"[^"\r\n]+),(?=\s*(?:\r?\n|$))', r'\1",', raw)
+                          repaired = re.sub(r',(\s*[}\]])', r'\1', repaired)
+                          try:
+                              return json.loads(repaired).get("MiX", {})
+                          except json.JSONDecodeError:
+                              # Fallback: extract just the core "changelog": [...] array
+                              cm = re.search(r'"changelog"\s*:\s*(\[.*?\])', repaired, re.DOTALL)
+                              if cm:
+                                  return {"changelog": json.loads(cm.group(1))}
+                              raise
+                      except Exception as e:
+                          print(f"::warning::Attempt {attempt} to fetch {LATEST_JSON_URL} failed: {e}")
+                          if attempt < 3:
+                              time.sleep(3)
+              finally:
+                  socket.getaddrinfo = orig_getaddrinfo
+              return {}
+
+          def build_changelog_md(core_version, max_build, prev_build, prev_published_at, updated_files):
+              mix_data = fetch_latest_json()
+              sections = []
+
+              # Parse B<build>-v<version>: blocks from MiX.changelog
+              blocks = []
+              cur_build, cur_ver, cur_items = 0, "", []
+              in_block = False
+              for line in mix_data.get("changelog", []):
+                  line = line.strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^B(\d+)-v([0-9.]+):?$', line)
+                  if m:
+                      if in_block:
+                          blocks.append((cur_build, cur_ver, cur_items))
+                      cur_build, cur_ver, cur_items, in_block = int(m.group(1)), m.group(2), [], True
+                  elif in_block:
+                      cur_items.append(line)
+              if in_block:
+                  blocks.append((cur_build, cur_ver, cur_items))
+
+              core_updated = any(f.startswith("MiXplorer_") for f in updated_files)
+              matched_blocks = []
+              if core_updated:
+                  if prev_build > 0:
+                      matched_blocks = [
+                          b for b in blocks
+                          if b[0] > prev_build and (max_build == 0 or b[0] <= max_build)
+                      ]
+                  else:
+                      matched_blocks = [b for b in blocks if b[1] == core_version]
+                      if not matched_blocks and core_version == "unknown":
+                          matched_blocks = blocks[:1]
+
+              if matched_blocks:
+                  for b_code, ver, items in matched_blocks:
+                      sections.append(f"**v{ver} (B{b_code})**")
+                      sections.extend(f"- {item}" for item in items)
+                      sections.append("")
+
+              # Add-on changelogs for any updated add-on APKs
+              addon_notes = []
+              updated_addons = [f.lower() for f in updated_files if not f.startswith("MiXplorer_")]
+              for addon in mix_data.get("addons", []):
+                  name = addon.get("name", "")
+                  fnames = addon.get("filenames") or ([addon["filename"]] if addon.get("filename") else [])
+                  matched = any(
+                      (name and f"mix{name.lower()}" in u) or any(u == fn.lower() for fn in fnames)
+                      for u in updated_addons
+                  )
+                  if matched and addon.get("changelog"):
+                      label = name.capitalize() if name else os.path.splitext(fnames[0])[0]
+                      notes = "; ".join(c.strip() for c in addon["changelog"] if c.strip())
+                      if notes:
+                          addon_notes.append(f"- **{label}:** {notes}")
+
+              if addon_notes:
+                  sections.append("**Add-on Changes:**")
+                  sections.extend(addon_notes)
+                  sections.append("")
+
+              # Fallback: combine beta pre-release changelogs since last stable release if /latest/ hasn't updated yet
+              if core_updated and not matched_blocks:
+                  rel_res = requests.get(f"https://api.github.com/repos/{REPO}/releases?per_page=20", headers=HEADERS)
+                  if rel_res.status_code == 200:
+                      beta_entries = []
+                      for rel in rel_res.json():
+                          if not rel.get("prerelease"):
+                              continue
+                          if prev_published_at and rel.get("published_at", "") <= prev_published_at:
+                              continue
+                          body = rel.get("body", "")
+                          cm = re.search(r'### Changelog\s+(.*?)(?=\n### |\Z)', body, re.DOTALL)
+                          if cm:
+                              beta_entries.append(f"**{rel['tag_name']}**\n{cm.group(1).strip()}")
+                      if beta_entries:
+                          sections.append("_Compiled from beta builds (official stable feed pending):_\n")
+                          sections.append("\n\n".join(beta_entries))
+
+              return "\n".join(sections).strip() or "- Routine release synchronization."
+
+          changelog_md = build_changelog_md(core_version, max_build, prev_build, prev_published_at, new_or_updated)
+
+          # 9. Render Markdown release notes
           with open("release_notes.md", "w") as md:
               md.write("Mirrored from official [Google Drive](https://drive.google.com/drive/folders/1BfeK39boriHy-9q76eXLLqbCwfV17-Gv) distribution.\n\n")
+              md.write("### Changelog\n\n")
+              md.write(f"{changelog_md}\n\n")
               md.write("### What's Changed\n")
               if not published_assets:
                   md.write("- Initial mirror synchronization.\n\n")
