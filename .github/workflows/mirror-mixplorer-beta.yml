@@ -107,21 +107,21 @@ jobs:
 
           changelog_md = "\n".join(changelog_items) if changelog_items else "- Routine beta maintenance and performance optimizations."
 
-          # 4. Determine prospective version and tag
-          core_version = "beta"
-          build_codes = []
+          # 4. Determine latest version/build and keep only APKs for that version
+          parsed = []
           for url in target_urls:
-              fn = os.path.basename(url)
-              vm = re.search(r'MiXplorer_v?([0-9.]+)', fn)
-              if vm:
-                  core_version = vm.group(1)
-              bm = re.search(r'_B(\d+)', fn)
-              if bm:
-                  build_codes.append(int(bm.group(1)))
+           fn = os.path.basename(url)
+           vm = re.search(r'MiXplorer_v?([0-9.]+)', fn)
+           bm = re.search(r'_B(\d+)', fn)
+           ver = vm.group(1) if vm else "0"
+           bld = int(bm.group(1)) if bm else 0
+           ver_tuple = tuple(int(x) for x in ver.split('.')) if vm else (0,)
+           parsed.append((ver_tuple, bld, ver, url))
 
-          max_build = max(build_codes) if build_codes else 0
-          release_tag = f"v{core_version}-beta+{max_build}"
-          print(f"Targeting build tag: {release_tag}")
+           _, max_build, core_version, _ = max(parsed, key=lambda x: (x[0], x[1]))
+           target_urls = [url for _, _, ver, url in parsed if ver == core_version]
+           release_tag = f"v{core_version}-beta+{max_build}"
+           print(f"Targeting build tag: {release_tag} ({len(target_urls)} APK(s))")
 
           # 5. Fast-path check: skip downloading if release tag exists
           check_req = urllib.request.Request(
